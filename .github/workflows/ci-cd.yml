@@ -1,0 +1,92 @@
+name: CI-CD Wheel & Docker
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+  packages: write  # Permite publicar la imagen en ghcr.io
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ${{ github.repository }}
+
+jobs:
+  quality-test-wheel:
+    name: Lint, Type-Check, Tests & Build Wheel
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout del código
+        uses: actions/checkout@v4
+
+      - name: Configurar Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Instalar paquete en modo editable + herramientas dev
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev]"
+
+      - name: 1. Linter (Ruff)
+        run: python -m ruff check src tests
+
+      - name: 2. Tipado estático (Mypy strict)
+        run: python -m mypy -p orders_api -p tests
+
+      - name: 3. Pruebas automatizadas (Pytest)
+        run: python -m pytest -v
+
+      - name: 4. Construir y verificar rueda (.whl)
+        run: |
+          python -m build
+          python -m twine check dist/*
+
+      - name: Subir artefacto .whl al resumen del workflow
+        uses: actions/upload-artifact@v4
+        with:
+          name: orders-api-wheel
+          path: dist/*.whl
+
+  docker-build-push:
+    name: Build Multistage & Push Registry
+    needs: quality-test-wheel
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout del código
+        uses: actions/checkout@v4
+
+      - name: Configurar Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Autenticar contra Container Registry (GHCR)
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extraer etiquetas y metadatos de imagen
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          tags: |
+            type=sha,prefix=sha-
+            type=raw,value=latest
+
+      - name: Construir y publicar imagen multistage
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
